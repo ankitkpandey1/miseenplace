@@ -15,13 +15,14 @@ import configparser
 import json
 import os
 import re
+import secrets
 import socket
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from http.client import HTTPException, HTTPMessage
 from pathlib import Path
@@ -202,18 +203,28 @@ class Client:
         params: Mapping[str, object] | None = None,
         post: bool = False,
         method: str | None = None,
+        multipart: tuple[bytes, str] | None = None,
     ) -> dict[str, object]:
         """One API call. A failed POST is `SendRefused` when nothing can have been posted.
 
         `method` overrides the verb for a call with a body (PATCH to edit a message).
+        `multipart` is a ready (body, content type) pair, for a file upload (a POST).
         """
         query = urllib.parse.urlencode(params or {})
         url = f"{self.creds.site}/api/v1/{path}"
-        req = (
-            urllib.request.Request(url, data=query.encode(), headers=self._headers, method=method)
-            if post or method
-            else urllib.request.Request(f"{url}?{query}", headers=self._headers)
-        )
+        if multipart:
+            post = True
+            body_bytes, content_type = multipart
+            headers = {**self._headers, "Content-Type": content_type}
+            req = urllib.request.Request(url, data=body_bytes, headers=headers, method=method)
+        else:
+            req = (
+                urllib.request.Request(
+                    url, data=query.encode(), headers=self._headers, method=method
+                )
+                if post or method
+                else urllib.request.Request(f"{url}?{query}", headers=self._headers)
+            )
         try:
             with self._opener.open(req, timeout=TIMEOUT) as r:
                 body = cast(dict[str, object], json.load(r))
@@ -236,7 +247,29 @@ class Client:
         return body
 
 
+def multipart_file(name: str, content: bytes) -> tuple[bytes, str]:
+    """A one-file multipart/form-data body (field `file`) and its Content-Type header."""
+    boundary = "mep" + secrets.token_hex(16)
+    quoted = urllib.parse.quote(name)
+    head = (
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="file"; filename="{quoted}"; '
+        f"filename*=UTF-8''{quoted}\r\n"
+        "Content-Type: application/octet-stream\r\n\r\n"
+    )
+    body = head.encode() + content + f"\r\n--{boundary}--\r\n".encode()
+    return body, f"multipart/form-data; boundary={boundary}"
+
+
 # ---- pure helpers over Zulip payloads ----
+
+
+def attachment_path(name: str) -> str:
+    """The absolute path of a file to attach; it must exist now, `send` reads it later."""
+    path = Path(name).expanduser().resolve()
+    if not path.is_file():
+        raise MiseError(f"cannot attach {name!r}: not a file")
+    return str(path)
 
 
 def key_of(m: ZMessage, me: str) -> str:
@@ -301,7 +334,7 @@ class ZulipSource:
         self.noise_topics = noise_topics
         self.participation_days = participation_days
         self.cursors = Cursors(root, self.name)
-        self.outbox = Outbox(root, self.name, self._deliver)
+        self.outbox = Outbox(root, self.name, self._deliver, self._upload)
 
     @classmethod
     def from_config(cls, root: Path, settings: dict[str, object]) -> "ZulipSource":
@@ -446,11 +479,10 @@ class ZulipSource:
             if n.isdigit():
                 out.append(int(n))
                 continue
-            hits = [
-                u["user_id"]
+            named = [
+                u
                 for u in members
                 if u["is_active"]
-                and not u["is_bot"]
                 and n
                 in (
                     u["full_name"].lower(),
@@ -459,6 +491,8 @@ class ZulipSource:
                     u["email"].lower().split("@")[0],
                 )
             ]
+            # a person wins over a bot of the same name; a bot is found when no person is
+            hits = [u["user_id"] for u in named if not u["is_bot"]] or [u["user_id"] for u in named]
             if len(hits) != 1:
                 raise SourceError(f"cannot resolve user {n!r}: {hits or 'no match'}")
             out.append(hits[0])
@@ -515,6 +549,11 @@ class ZulipSource:
         return message_id
 
     def draft(self, target: Target, text: str) -> Draft:
+        return self.draft_with_files(target, text, [])
+
+    def draft_with_files(self, target: Target, text: str, files: Sequence[str]) -> Draft:
+        """Like `draft`; `send` uploads each file and appends its link to the text."""
+        paths = [attachment_path(f) for f in files]
         if target.reply_to:
             m = cast(
                 ZMessage,
@@ -522,12 +561,12 @@ class ZulipSource:
                     "message"
                 ],
             )
-            return self.outbox.draft(self._reply_target(m), quote_reply(m, self.site, text))
+            return self.outbox.draft(self._reply_target(m), quote_reply(m, self.site, text), paths)
         if target.thread is None:
             ids = ",".join(map(str, self.resolve_users(target.to)))
-            return self.outbox.draft(Target(ids, None, None, f"DM: {target.to}"), text)
+            return self.outbox.draft(Target(ids, None, None, f"DM: {target.to}"), text, paths)
         label = f"#{target.to} > {target.thread}"
-        return self.outbox.draft(Target(target.to, target.thread, None, label), text)
+        return self.outbox.draft(Target(target.to, target.thread, None, label), text, paths)
 
     def _reply_target(self, m: ZMessage) -> Target:
         recipient = m["display_recipient"]
@@ -540,6 +579,16 @@ class ZulipSource:
 
     def send(self, draft_id: str) -> str:
         return self.outbox.send(draft_id)
+
+    def _upload(self, path: Path) -> str:
+        """Upload one file (POST /user_uploads); returns its markdown link. Posts nothing."""
+        try:
+            body = multipart_file(path.name, path.read_bytes())
+            url = str(self.client.call("user_uploads", multipart=body)["url"])
+        except (OSError, SourceError, KeyError) as e:
+            # nothing was posted: the draft stays sendable
+            raise SendRefused(f"upload of {path.name} failed ({type(e).__name__})") from None
+        return f"[{path.name}]({url})"
 
     def _deliver(self, target: Target, text: str) -> str:
         if target.edit_of:

@@ -26,7 +26,7 @@ from miseenplace import (
 from miseenplace.assets import skills_dir
 from miseenplace.chat import Message, Target
 from miseenplace.config import CONFIG_NAME, load_config, resolve_root
-from miseenplace.consent import discard_draft, mark_draft, pending_drafts
+from miseenplace.consent import Draft, discard_draft, mark_draft, pending_drafts
 from miseenplace.inbox import (
     Inbox,
     InboxItem,
@@ -52,7 +52,15 @@ from miseenplace.model import (
 )
 from miseenplace.render import brief, diary_line, format_message, line, standup
 from miseenplace.sources import open_source
-from miseenplace.sources.base import Deletable, Digestible, Editable, Lookup, Source, SourceError
+from miseenplace.sources.base import (
+    Attachable,
+    Deletable,
+    Digestible,
+    Editable,
+    Lookup,
+    Source,
+    SourceError,
+)
 from miseenplace.storage.base import Storage, StorageError
 from miseenplace.store import Store
 from miseenplace.tour import tour
@@ -244,6 +252,9 @@ def add_inbox_parsers(
     d = sub.add_parser("draft", help="store the exact text of a message; nothing is posted")
     add_target_args(d)
     d.add_argument("--reply-to", help="id of the message to quote-reply to")
+    d.add_argument(
+        "--attach", action="append", metavar="PATH", help="a file to upload on `send` (repeatable)"
+    )
     d.add_argument("text", help="message text, or - to read stdin")
     dl = sub.add_parser("drafts", help="list drafts not yet sent, or discard some")
     dl.add_argument("--discard", nargs="+", metavar="ID", help="throw these unsent drafts away")
@@ -714,6 +725,14 @@ def run_triage(store: Store, src: Source, a: argparse.Namespace) -> None:
         print(f"send: miseenplace send {d.id}   (only after the human says yes to this text)")
 
 
+def run_draft(src: Source, a: argparse.Namespace) -> Draft:
+    if not a.attach:
+        return src.draft(target_of(a), read_text(a.text))
+    if not isinstance(src, Attachable):
+        raise MiseError(f"source {src.name!r} does not offer --attach")
+    return src.draft_with_files(target_of(a), read_text(a.text), a.attach)
+
+
 def run_edit(src: Source, a: argparse.Namespace) -> None:
     if not isinstance(src, Editable):
         raise MiseError(f"source {src.name!r} does not offer edit")
@@ -747,7 +766,7 @@ def run_source_cmd(store: Store, a: argparse.Namespace) -> None:
     elif a.cmd == "today":
         run_today(src, a)
     elif a.cmd == "draft":
-        d = src.draft(target_of(a), read_text(a.text))
+        d = run_draft(src, a)
         print(d.preview())
         print(f"send: miseenplace send {d.id}   (only after the human says yes to this text)")
     elif a.cmd == "drafts" and a.discard:

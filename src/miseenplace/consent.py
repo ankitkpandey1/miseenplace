@@ -11,6 +11,10 @@ else (a timeout after the request left, a cut response): nobody knows whether it
 the draft becomes `unknown` and is never retried automatically. The human checks the thread, then
 runs `send DRAFT --mark-sent` or `send DRAFT --mark-unsent`.
 
+A draft may list files (`attachments`, absolute paths). `send` uploads each through the source's
+`upload` and appends the returned links to the stored text; the human approved the text and the
+file list. An upload that fails posts nothing, so the draft stays sendable.
+
 This is a structural gate, not proof that a human said yes (see docs/security.md).
 """
 
@@ -19,8 +23,8 @@ import json
 import re
 import secrets
 import time
-from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from collections.abc import Callable, Sequence
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from miseenplace import private
@@ -60,6 +64,7 @@ class Draft:
     created_ts: float = 0.0
     status: str = "drafted"  # drafted | sent | unknown | discarded
     sent_ref: str | None = None
+    attachments: list[str] = field(default_factory=list)  # absolute paths, uploaded by `send`
 
     def preview(self) -> str:
         """What the human must see before saying yes: destination and the exact text."""
@@ -67,29 +72,38 @@ class Draft:
         dest = t.label or (f"#{t.to} > {t.thread}" if t.thread else f"DM: {t.to}")
         if t.edit_of:
             dest = f"EDIT of message {t.edit_of} ({dest})"
-        return f"draft {self.id} -> {dest}\n----- exact text -----\n{self.text}\n----- end -----"
+        files = "".join(f"\nattached: {Path(p).name} ({p})" for p in self.attachments)
+        head = f"draft {self.id} -> {dest}\n----- exact text -----\n{self.text}\n----- end -----"
+        return head + files
 
 
-def digest(target: Target, text: str) -> str:
-    """Hash of the destination AND the text, so editing either invalidates the draft."""
+def digest(target: Target, text: str, attachments: Sequence[str] = ()) -> str:
+    """Hash of the destination, the text and the files, so editing any invalidates the draft."""
     fields = asdict(target)
     if fields["edit_of"] is None:  # drafts stored before edits existed keep their hash
         del fields["edit_of"]
-    canonical = json.dumps({"target": fields, "text": text}, sort_keys=True)
+    body: dict[str, object] = {"target": fields, "text": text}
+    if attachments:  # drafts without files keep the hash they had before attachments existed
+        body["attachments"] = list(attachments)
+    canonical = json.dumps(body, sort_keys=True)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 Deliver = Callable[[Target, str], str]  # (target, exact text) -> id of the posted message
+Upload = Callable[[Path], str]  # file -> the markdown link to put in the message
 
 
 class Outbox:
     """Drafts of one source, one JSON file per draft under <root>/state/drafts/."""
 
-    def __init__(self, root: Path, source: str, deliver: Deliver) -> None:
+    def __init__(
+        self, root: Path, source: str, deliver: Deliver, upload: Upload | None = None
+    ) -> None:
         self.root = root
         self.dir = root / "state" / "drafts"
         self.source = source
         self._deliver = deliver
+        self._upload = upload
 
     @property
     def ttl_seconds(self) -> float:
@@ -106,17 +120,20 @@ class Outbox:
     def _claim_path(self, draft_id: str) -> Path:
         return self._path(draft_id).with_suffix(".sending")
 
-    def draft(self, target: Target, text: str) -> Draft:
+    def draft(self, target: Target, text: str, attachments: Sequence[str] = ()) -> Draft:
         if not text.strip():
             raise ConsentError("empty message")
+        if attachments and self._upload is None:
+            raise ConsentError(f"source {self.source!r} cannot attach files")
         d = Draft(
             id="d" + secrets.token_hex(4),
             source=self.source,
             target=target,
             text=text,
-            sha256=digest(target, text),
+            sha256=digest(target, text, attachments),
             created=now(),
             created_ts=time.time(),
+            attachments=list(attachments),
         )
         private.create_exclusive(self._path(d.id), json.dumps(asdict(d), indent=1))
         return d
@@ -166,7 +183,7 @@ class Outbox:
                 f"{self._recovery(draft_id)}"
             ) from None
         try:
-            ref = self._deliver(d.target, d.text)
+            ref = self._deliver(d.target, self._with_links(d))
         except NotDelivered:
             claim.unlink()  # nothing was posted: the draft stays sendable
             raise
@@ -181,6 +198,15 @@ class Outbox:
         claim.unlink()
         return ref
 
+    def _with_links(self, d: Draft) -> str:
+        """The approved text plus one link per uploaded file; an upload failure posts nothing."""
+        if not d.attachments:
+            return d.text
+        if self._upload is None:
+            raise NotDelivered(f"source {self.source!r} cannot attach files")
+        links = [self._upload(Path(p)) for p in d.attachments]
+        return d.text + "\n\n" + "\n".join(links)
+
     def _check_sendable(self, d: Draft) -> None:
         if d.status == "sent":
             raise ConsentError(f"draft {d.id} was already sent (ref {d.sent_ref})")
@@ -188,7 +214,7 @@ class Outbox:
             raise ConsentError(f"draft {d.id}: delivery was not confirmed. {self._recovery(d.id)}")
         if d.status == "discarded":
             raise ConsentError(f"draft {d.id} was discarded; draft again")
-        if digest(d.target, d.text) != d.sha256:
+        if digest(d.target, d.text, d.attachments) != d.sha256:
             raise ConsentError(f"draft {d.id} was modified after it was drafted; draft again")
         if self._expired(d):
             raise ConsentError(

@@ -7,7 +7,7 @@ config, never in the source code.
 """
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol, runtime_checkable
@@ -99,6 +99,15 @@ class Editable(Protocol):
     name: str
 
     def edit(self, message_id: str, text: str) -> Draft: ...
+
+
+@runtime_checkable
+class Attachable(Protocol):
+    """Optional: a draft that carries files (`mep draft --attach`); `send` uploads them."""
+
+    name: str
+
+    def draft_with_files(self, target: Target, text: str, files: Sequence[str]) -> Draft: ...
 
 
 @runtime_checkable
