@@ -31,6 +31,8 @@ class Seen:
         default_factory=list
     )  # PATCH path, body
     deletes: list[str] = field(default_factory=list)  # DELETE paths
+    members: list[dict[str, object]] = field(default_factory=list)  # served by GET /users
+    uploads: list[tuple[str, bytes]] = field(default_factory=list)  # (filename, content) posted
 
 
 def handler_for(seen: Seen) -> type[BaseHTTPRequestHandler]:
@@ -66,7 +68,7 @@ def handler_for(seen: Seen) -> type[BaseHTTPRequestHandler]:
                     return
                 self.reply(200, json.dumps({"result": "success", "message": found[0]}).encode())
                 return
-            body = {"result": "success", "members": [], "messages": seen.messages}
+            body = {"result": "success", "members": seen.members, "messages": seen.messages}
             self.reply(200, json.dumps({**body, "found_oldest": True}).encode())
 
         def do_PATCH(self) -> None:
@@ -91,10 +93,29 @@ def handler_for(seen: Seen) -> type[BaseHTTPRequestHandler]:
             known = [int(m["id"]) for m in seen.messages] + seen.unreadable  # type: ignore[call-overload]
             return int(self.path.rsplit("/", 1)[1]) in known
 
+        def upload(self, raw: bytes) -> None:
+            ctype = self.headers.get("Content-Type", "")
+            boundary = ctype.split("boundary=")[1].encode()
+            part = raw.split(b"--" + boundary)[1]
+            head, content = part.split(b"\r\n\r\n", 1)
+            name = re.search(rb'filename="([^"]*)"', head)
+            seen.uploads.append(
+                (urllib.parse.unquote(name[1].decode()) if name else "", content[:-2])
+            )
+            if seen.mode == "reject":
+                self.reply(400, b'{"result":"error","msg":"file too big"}')
+                return
+            url = f"/user_uploads/1/ab/{len(seen.uploads)}/file"
+            self.reply(200, json.dumps({"result": "success", "url": url, "uri": url}).encode())
+
         def do_POST(self) -> None:
             seen.authorization.append(self.headers.get("Authorization"))
             size = int(self.headers.get("Content-Length", 0))
-            seen.posts.append(urllib.parse.parse_qs(self.rfile.read(size).decode()))
+            raw = self.rfile.read(size)
+            if self.path == "/api/v1/user_uploads":
+                self.upload(raw)
+                return
+            seen.posts.append(urllib.parse.parse_qs(raw.decode()))
             if seen.mode == "reject":
                 self.reply(400, b'{"result":"error","msg":"bad stream"}')
             elif seen.mode == "hang":  # accepted, but the answer comes too late

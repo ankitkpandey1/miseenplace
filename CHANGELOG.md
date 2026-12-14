@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `--dm` resolves bot users too (by full name, email or email local part), so a group DM of people and a bot works for `draft`, `send` and `thread`. A person still wins over a bot of the same name; before this a bot gave `cannot resolve user ...: no match`.
+- `mep draft --attach PATH` (repeatable): the draft stores the file paths and its preview lists `attached: NAME (PATH)`; `mep send` uploads each file through Zulip `POST /user_uploads` with the account mep already uses and appends the returned links to the stored text. The file list is covered by the draft hash. A failed upload posts nothing and leaves the draft sendable. Sources opt in with `draft_with_files(target, text, files)` (`Attachable`) and an `upload` passed to the `Outbox`.
+
 ## 0.5.3
 
 - Quote replies to a message that itself quotes another now render: the quote fence is one backtick longer than any run inside the quoted text (it was always three, so the inner fence closed the outer one).
